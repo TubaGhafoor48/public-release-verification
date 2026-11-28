@@ -1,0 +1,26 @@
+name: Public release verifier environment intake
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read-only platform and verifier provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cat /etc/os-release
+          uname -smr
+          printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          printf 'UTC: '; date -u +%FT%TZ
+          dpkg-query -W gpgv libgcrypt20 libgpg-error0 libassuan0 libc6 ubuntu-keyring || true
+          command -v gpgv
+          sha256sum /usr/bin/gpgv
+          dpkg -S /usr/bin/gpgv
+          ldd /usr/bin/gpgv
+          apt-cache policy gpgv libgcrypt20 libgpg-error0 ubuntu-keyring
+          dpkg -V gpgv libgcrypt20 libgpg-error0 ubuntu-keyring
+          sha256sum /usr/share/keyrings/ubuntu-archive-keyring.gpg
