@@ -67,8 +67,8 @@ jobs:
                   assert matched,(name,str(rp)); print('VERIFIED_NATIVE',name,str(live),str(rp),sha(rp),flush=True)
           for p in sorted((w/'lists').glob('*InRelease')): print('APT_SIGNED_INDEX',p.name,sha(p),flush=True)
           print('PACKAGE_CHAIN_PASS',flush=True)
-          base='https://cdimage.ubuntu.com/ubuntu/releases/26.04.1/release/'
-          pins={'SHA256SUMS':'0daa248426442137c56a5122b89bda08e5854f565a6eed26dec5622094d3e5a3','SHA256SUMS.gpg':'bfa9b6e8b87298c3dfed6310029e370c4bd5f553175fb2c57705cd11bfb84086'}
+          base='https://cdimages.ubuntu.com/ubuntu/releases/24.04.5/release/'
+          pins={'SHA256SUMS':'f1a65b3e76fe1fab50373db6102412f282bbec87fcc4e49450144ac2466cb621','SHA256SUMS.gpg':'94b60d45bb49b5d8474351228a56cddcf30778842d631146db2deb6585d3b11d'}
           for n,h in pins.items():
               subprocess.run(['/usr/bin/curl','--fail','--silent','--show-error','--proto','=https','--max-time','30','--max-filesize','65536','--output',n,base+n],check=True);assert sha(w/n)==h;print('PINNED_INPUT',n,h,flush=True)
           def packets(data):
@@ -117,7 +117,7 @@ jobs:
           for label,k,sf,m in [('NEGATIVE_MANIFEST',key,signature,altered),('NEGATIVE_WRONG_KEY',archive,signature,manifest),('NEGATIVE_SIGNATURE',key,tamper,manifest)]:
               ok,rc=verify(label,k,sf,m,pin);assert not ok and rc!=0,label;print(label,'PASS',flush=True)
           ok,rc=verify('NEGATIVE_FINGERPRINT_POLICY',key,signature,manifest,'0'*40);assert not ok and rc==0
-          name='ubuntu-26.04.1-live-server-arm64.iso';expected_sha='af78753c94b924c85c4964c670692a853f7c80299a4064e317edad95462e3168'
+          name='ubuntu-24.04.5-live-server-arm64.iso';expected_sha='f12484464c7d4d73e2167e0a7dbda1e669f8fae9bcf778dc0944937034b320cb'
           def row(data):
               matches=[m.group(1) for l in data.decode('ascii').splitlines() if (m:=re.fullmatch(r'([0-9a-f]{64}) [ *]'+re.escape(name),l))];assert len(matches)==1;return matches[0]
           assert row(manifest.read_bytes())==expected_sha
