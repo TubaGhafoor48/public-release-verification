@@ -1,0 +1,129 @@
+name: Verify pinned Ubuntu ARM64 installer checksum
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify authenticated packages and signed public checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          export PATH=/usr/bin:/bin
+          unset LD_PRELOAD LD_LIBRARY_PATH GNUPGHOME PYTHONPATH
+          test "${ImageOS:-}" = ubuntu24
+          test "${ImageVersion:-}" = 20261122.23.1
+          test "$(uname -m)" = x86_64
+          cat /etc/os-release
+          uname -smr
+          printf 'Image %s %s\n' "$ImageOS" "$ImageVersion"
+          date -u +%FT%TZ
+          W=$(mktemp -d)
+          cd "$W"
+          mkdir -m 700 home lists packages gnupg
+          mkdir -m 700 lists/partial
+          export HOME="$W/home" GNUPGHOME="$W/gnupg"
+          printf '%s\n' 'f14d026b9eae172c432e015bce227483293b4966f2f3fdcfa582f71d3dbb2ae8  /usr/bin/gpgv' '80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31  /usr/share/keyrings/ubuntu-archive-keyring.gpg' | sha256sum -c -
+          for suite in noble noble-updates noble-security; do printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu %s main\n' "$suite"; done > sources.list
+          aptopts=(-o "Dir::Etc::sourcelist=$W/sources.list" -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$W/lists" -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false -o Acquire::Check-Valid-Until=true -o APT::Get::AllowUnauthenticated=false -o Acquire::Languages=none -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::https::Timeout=30)
+          apt-get "${aptopts[@]}" update
+          export WORK="$W"
+          python3 - <<'PY'
+          import os, pathlib, subprocess, hashlib, re, json, base64, time, shutil
+          w=pathlib.Path(os.environ['WORK']); sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+          def cmd(*a): return subprocess.check_output(a,text=True).strip()
+          opts=['-o','Dir::Etc::sourcelist='+str(w/'sources.list'),'-o','Dir::Etc::sourceparts=-','-o','Dir::State::lists='+str(w/'lists'),'-o','APT::Get::AllowUnauthenticated=false','-o','Acquire::AllowInsecureRepositories=false']
+          packages={'gpgv':'2.4.4-2ubuntu17.6','libgcrypt20':'1.10.3-2ubuntu0.2','libgpg-error0':'1.47-3build2.1','libassuan0':'2.5.6-1build1','libc6':'2.39-0ubuntu8.12','ubuntu-keyring':'2023.11.28.1','libnpth0t64':'1.6-3.1build1','zlib1g':'1:1.3.dfsg-3.1ubuntu2.3','libbz2-1.0':'1.0.8-5.1ubuntu0.1'}
+          linked=cmd('/usr/bin/ldd','/usr/bin/gpgv'); print(linked,flush=True)
+          expected={'libz.so.1':'zlib1g','libbz2.so.1.0':'libbz2-1.0','libgcrypt.so.20':'libgcrypt20','libassuan.so.0':'libassuan0','libnpth.so.0':'libnpth0t64','libgpg-error.so.0':'libgpg-error0','libc.so.6':'libc6','ld-linux-x86-64.so.2':'libc6'}
+          paths={'gpgv':[pathlib.Path('/usr/bin/gpgv')],'ubuntu-keyring':[pathlib.Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg'),pathlib.Path('/etc/apt/trusted.gpg.d/ubuntu-keyring-2012-cdimage.gpg')]}; seen=set()
+          for line in linked.splitlines():
+              s=line.strip().split()
+              if s[0]=='linux-vdso.so.1': continue
+              assert 'not found' not in line
+              p=pathlib.Path(s[2] if len(s)>2 and s[1]=='=>' else s[0]); n=pathlib.Path(s[0]).name
+              assert n in expected and p.is_absolute(),line
+              seen.add(n); paths.setdefault(expected[n],[]).append(p)
+          assert seen==set(expected)
+          for name,version in packages.items():
+              installed=cmd('dpkg-query','-W','-f=${Version}',name);print('PACKAGE',name,installed,flush=True);assert installed==version,(name,installed,version)
+              policy=cmd('apt-cache',*opts,'policy',name);print(policy,flush=True);assert re.search(r'^\s*Candidate: '+re.escape(version)+r'$',policy,re.M)
+              assert not cmd('dpkg','-V',name),'dpkg integrity mismatch'
+              fields=cmd('apt-cache',*opts,'show',name+'='+version); hashes=set(re.findall(r'^SHA256: ([0-9a-f]{64})$',fields,re.M));assert len(hashes)==1,(name,hashes)
+              out=w/'packages'/name;out.mkdir();subprocess.run(['apt-get',*opts,'download',name+'='+version],cwd=out,check=True)
+              debs=list(out.glob('*.deb'));assert len(debs)==1 and sha(debs[0]) in hashes; print('AUTHENTICATED_DEB',name,sha(debs[0]),flush=True)
+              root=out/'extracted';subprocess.run(['dpkg-deb','-x',str(debs[0]),str(root)],check=True)
+              listed=cmd('dpkg-query','-L',name).splitlines()
+              for live in paths.get(name,[]):
+                  rp=live.resolve(); candidates=[x for x in listed if pathlib.Path(x).is_file() and pathlib.Path(x).resolve()==rp]
+                  assert candidates,(name,str(live)); matched=False
+                  for x in candidates:
+                      q=root/x.lstrip('/')
+                      if q.is_file() and not q.is_symlink() and sha(q)==sha(rp): matched=True;break
+                  assert matched,(name,str(rp)); print('VERIFIED_NATIVE',name,str(live),str(rp),sha(rp),flush=True)
+          for p in sorted((w/'lists').glob('*InRelease')): print('APT_SIGNED_INDEX',p.name,sha(p),flush=True)
+          print('PACKAGE_CHAIN_PASS',flush=True)
+          base='https://cdimage.ubuntu.com/ubuntu/releases/26.04.1/release/'
+          pins={'SHA256SUMS':'0daa248426442137c56a5122b89bda08e5854f565a6eed26dec5622094d3e5a3','SHA256SUMS.gpg':'bfa9b6e8b87298c3dfed6310029e370c4bd5f553175fb2c57705cd11bfb84086'}
+          for n,h in pins.items():
+              subprocess.run(['/usr/bin/curl','--fail','--silent','--show-error','--proto','=https','--max-time','30','--max-filesize','65536','--output',n,base+n],check=True);assert sha(w/n)==h;print('PINNED_INPUT',n,h,flush=True)
+          def packets(data):
+              i=0
+              while i<len(data):
+                  c=data[i];i+=1;assert c&128
+                  if c&64:
+                      tag=c&63;v=data[i];i+=1
+                      if v<192:n=v
+                      elif v<224:n=((v-192)<<8)+data[i]+192;i+=1
+                      elif v==255:n=int.from_bytes(data[i:i+4],'big');i+=4
+                      else:raise ValueError('partial packet not admitted')
+                  else:
+                      tag=(c>>2)&15;typ=c&3;assert typ!=3;k=(1,2,4)[typ];n=int.from_bytes(data[i:i+k],'big');i+=k
+                  assert i+n<=len(data);yield tag,data[i:i+n];i+=n
+          def mpi(b,i):
+              bits=int.from_bytes(b[i:i+2],'big');n=(bits+7)//8;assert i+2+n<=len(b);v=int.from_bytes(b[i+2:i+2+n],'big');assert v.bit_length()==bits;return v,i+2+n
+          def fp(body):
+              assert body[0]==4;return hashlib.sha1(b'\x99'+len(body).to_bytes(2,'big')+body).hexdigest().upper()
+          def subpackets(data):
+              i=0
+              while i<len(data):
+                  v=data[i];i+=1
+                  if v<192:n=v
+                  elif v<255:n=((v-192)<<8)+data[i]+192;i+=1
+                  else:n=int.from_bytes(data[i:i+4],'big');i+=4
+                  assert n>0 and i+n<=len(data);yield data[i]&127,data[i+1:i+n];i+=n
+          key=pathlib.Path('/etc/apt/trusted.gpg.d/ubuntu-keyring-2012-cdimage.gpg');archive=pathlib.Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg');pin='843938DF228D22F7B3742BC0D94AA3F0EFE21092';ks=list(packets(key.read_bytes()));primary=[b for t,b in ks if t==6];assert len(primary)==1 and fp(primary[0])==pin and not any(t in (5,7) for t,b in ks)
+          kb=primary[0];assert kb[5]==1;mod,j=mpi(kb,6);exponent,j=mpi(kb,j);assert j==len(kb) and mod.bit_length()==4096 and exponent==65537
+          created=int.from_bytes(kb[1:5],'big');assert created<=time.time();assert not any(t==2 and len(b)>1 and b[1] in (0x20,0x28) for t,b in ks)
+          expiry=[]
+          for tag,b in ks:
+              if tag==2 and b[0]==4:
+                  n=int.from_bytes(b[4:6],'big');expiry.extend(int.from_bytes(v,'big') for t,v in subpackets(b[6:6+n]) if t==9)
+          assert all(x==0 or created+x>time.time() for x in expiry),'key expiry'
+          assert pin not in [fp(b) for t,b in packets(archive.read_bytes()) if t==6 and b[0]==4];print('DEDICATED_KEY',pin,sha(key),'RSA4096','expiry_fields',expiry,flush=True)
+          armor=(w/'SHA256SUMS.gpg').read_text().splitlines();start=armor.index('-----BEGIN PGP SIGNATURE-----');end=armor.index('-----END PGP SIGNATURE-----');raw=base64.b64decode(''.join(l for l in armor[start+1:end] if l and ':' not in l and not l.startswith('=')),validate=True);sig=list(packets(raw));assert len(sig)==1 and sig[0][0]==2
+          body=sig[0][1];assert body[:4]==bytes([4,0,1,10]);n=int.from_bytes(body[4:6],'big');hashed=list(subpackets(body[6:6+n]));assert [v for t,v in hashed if t==33]==[bytes([4])+bytes.fromhex(pin)];assert all(int.from_bytes(v,'big')<=time.time() for t,v in hashed if t==2)
+          off=6+n;un=int.from_bytes(body[off:off+2],'big');s,end=mpi(body,off+2+un+2);assert end==len(body) and 0<s<mod;assert mod.bit_length()//8>=83+11;print('FIXED_INPUT_SCOPE legacy-v4 RSA-PKCS1 SHA512 canonical MPI, modulus range, sufficient frame length; no PSS/OAEP',flush=True)
+          def verify(label,k,sigfile,manifest,expected):
+              t=subprocess.run(['/usr/bin/gpgv','--homedir',str(w/'gnupg'),'--keyring',str(k),'--status-fd','1',str(sigfile),str(manifest)],capture_output=True,text=True,timeout=20);print(label,'EXIT',t.returncode, t.stdout,t.stderr,flush=True)
+              lines=[x.split() for x in t.stdout.splitlines() if x.startswith('[GNUPG:] ')];valid=[x for x in lines if x[1]=='VALIDSIG'];bad={'BADSIG','ERRSIG','REVKEYSIG','EXPKEYSIG','EXPSIG','NO_PUBKEY','KEYEXPIRED','SIGEXPIRED'};accept=t.returncode==0 and len(valid)==1 and valid[0][2]==expected and valid[0][8]=='1' and valid[0][9]=='10' and valid[0][10]=='00' and valid[0][-1]==expected and not any(x[1] in bad for x in lines);return accept,t.returncode
+          manifest=w/'SHA256SUMS';signature=w/'SHA256SUMS.gpg';ok,rc=verify('POSITIVE',key,signature,manifest,pin);assert ok
+          altered=w/'tampered-manifest';x=bytearray(manifest.read_bytes());x[0]^=1;altered.write_bytes(x)
+          tamper=w/'tampered-signature';x=bytearray(raw);x[-1]^=1;tamper.write_bytes(x)
+          for label,k,sf,m in [('NEGATIVE_MANIFEST',key,signature,altered),('NEGATIVE_WRONG_KEY',archive,signature,manifest),('NEGATIVE_SIGNATURE',key,tamper,manifest)]:
+              ok,rc=verify(label,k,sf,m,pin);assert not ok and rc!=0,label;print(label,'PASS',flush=True)
+          ok,rc=verify('NEGATIVE_FINGERPRINT_POLICY',key,signature,manifest,'0'*40);assert not ok and rc==0
+          name='ubuntu-26.04.1-live-server-arm64.iso';expected_sha='af78753c94b924c85c4964c670692a853f7c80299a4064e317edad95462e3168'
+          def row(data):
+              matches=[m.group(1) for l in data.decode('ascii').splitlines() if (m:=re.fullmatch(r'([0-9a-f]{64}) [ *]'+re.escape(name),l))];assert len(matches)==1;return matches[0]
+          assert row(manifest.read_bytes())==expected_sha
+          for fixture in (manifest.read_bytes()+b'\n'+(expected_sha+' *'+name+'\n').encode(),b''):
+              try:row(fixture)
+              except AssertionError:pass
+              else:raise AssertionError('parser negative accepted')
+          print('ALL_CONTROLS_PASS',flush=True);print('AUTHENTICATED_ISO',name,expected_sha,flush=True)
+          PY
