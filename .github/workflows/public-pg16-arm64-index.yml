@@ -113,13 +113,37 @@ jobs:
               W=pathlib.Path(root);(W/"gnupg").mkdir(mode=0o700)
               ENV={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":str(W),"GNUPGHOME":str(W/"gnupg")}
               try:
+                  checkpoint="STARTUP_BUDGET"
                   budget()
-                  need(text(["/usr/bin/uname","-m"])=="aarch64" and text(["/usr/bin/dpkg","--print-architecture"])=="arm64","native runner")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_UNAME"
+                  need(text(["/usr/bin/uname","-m"])=="aarch64","native runner")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_DPKG"
+                  need(text(["/usr/bin/dpkg","--print-architecture"])=="arm64","native runner")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_OS_READ"
                   osr=pathlib.Path("/etc/os-release").read_text().splitlines()
-                  need("VERSION_CODENAME=noble" in osr and "ID=ubuntu" in osr,"runner OS")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_CODENAME"
+                  need("VERSION_CODENAME=noble" in osr,"runner OS")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_OS_ID"
+                  need("ID=ubuntu" in osr,"runner OS")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_IMAGE_VERSION"
                   image=os.environ.get("ImageVersion","")
-                  need(re.fullmatch(r"[0-9.]{1,40}",image) and os.environ.get("ImageOS")=="ubuntu24","runner image")
+                  report("STARTUP_IMAGE_VERSION",{"category":"EXPECTED_FORMAT" if re.fullmatch(r"[0-9.]{1,40}",image) else "MISSING" if not image else "INVALID"})
+                  need(re.fullmatch(r"[0-9.]{1,40}",image),"runner image")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_IMAGE_OS"
+                  image_os=os.environ.get("ImageOS")
+                  report("STARTUP_IMAGE_OS",{"category":"EXPECTED" if image_os=="ubuntu24" else "KNOWN_ARM_LABEL" if image_os=="ubuntu24-arm64" else "MISSING" if not image_os else "OTHER"})
+                  need(image_os=="ubuntu24","runner image")
+                  report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
+                  checkpoint="STARTUP_KERNEL_REPORT"
                   report("RUNNER",{"image":image,"arch":"arm64","kernel":text(["/usr/bin/uname","-r"])})
+                  checkpoint="POST_STARTUP"
                   for tool in ("/usr/bin/gpgv","/usr/bin/curl","/usr/bin/python3","/usr/bin/dpkg"):
                       p=pathlib.Path(tool).resolve();b=p.read_bytes();s=p.stat()
                       need(p.is_file() and s.st_uid==0 and not s.st_mode&0o022 and b[:6]==b"\x7fELF\x02\x01" and int.from_bytes(b[18:20],"little")==183,"tool identity")
@@ -151,6 +175,11 @@ jobs:
                   pairs=sorted(v for n,v in rows if n==NAMES[0] and (NAMES[1],v) in rows and floor(v))
                   report("RESULT",{"status":"ELIGIBLE_PACKAGE_CANDIDATE" if pairs else "PACKAGE_FLOOR_HOLD","matching_versions":pairs,"packages_downloaded":False,"runtime_tested":False})
               except Exception as ex:
-                  report("RESULT",{"status":"INDEX_AUTH_FAILURE","reason":type(ex).__name__,"packages_downloaded":False,"runtime_tested":False})
+                  code={"deadline":"STARTUP_DEADLINE","free space":"STARTUP_FREE_SPACE","scratch cap":"STARTUP_SCRATCH_CAP"}.get(str(ex),"STARTUP_BUDGET_FAILED") if checkpoint=="STARTUP_BUDGET" and isinstance(ex,ValueError) else checkpoint+"_FAILED"
+                  if checkpoint=="POST_STARTUP":
+                      report("RESULT",{"status":"INDEX_AUTH_FAILURE","reason":type(ex).__name__,"packages_downloaded":False,"runtime_tested":False})
+                  else:
+                      category="TIMEOUT" if isinstance(ex,subprocess.TimeoutExpired) else "TOOL_FAILURE" if type(ex) is ValueError and ex.args==("tool failure",) else "PREDICATE_OR_OTHER_FAILURE"
+                      report("RESULT",{"status":"STARTUP_VALIDATION_FAILURE","checkpoint":checkpoint,"failure_code":code,"category":category,"packages_downloaded":False,"runtime_tested":False})
                   raise SystemExit(1)
           PY
