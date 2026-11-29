@@ -1,0 +1,156 @@
+name: Public Ubuntu ARM64 PostgreSQL package metadata
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  index:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Verify signed public package indexes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export PATH=/usr/bin:/bin LC_ALL=C
+          unset LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PYTHONHOME GNUPGHOME
+          /usr/bin/python3 -I -B - <<'PY'
+          import datetime as dt, email.utils, hashlib, json, lzma, os, pathlib, re, shutil, subprocess, tempfile, time
+          BASE="https://ports.ubuntu.com/ubuntu-ports/dists/"
+          FP="F6ECB3762474EDA9D21B7022871920D1991BC93C"
+          KEY=pathlib.Path("/etc/apt/trusted.gpg.d/ubuntu-keyring-2018-archive.gpg")
+          RING=pathlib.Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+          KEY_HASH="5ebbeeb474034b1fa7e50abbe6f136e177fc826219e01f314b3623f7b3097e96"
+          RING_HASH="80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31"
+          INDEX="main/binary-arm64/Packages.xz"
+          NAMES=("postgresql-16","postgresql-client-16")
+          END=time.monotonic()+540
+          def need(ok,why):
+              if not ok: raise ValueError(why)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def run(a,t=20):
+              need(time.monotonic()<END,"deadline")
+              p=subprocess.run(a,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=min(t,max(1,int(END-time.monotonic()))),env=ENV)
+              need(len(p.stdout)+len(p.stderr)<=256*1024,"command output cap")
+              return p
+          def text(a):
+              p=run(a);need(p.returncode==0,"tool failure")
+              return p.stdout.decode().strip()
+          def budget():
+              need(time.monotonic()<END,"deadline")
+              need(shutil.disk_usage(W).free>=2*2**30,"free space")
+              need(sum(p.lstat().st_size for p in W.rglob("*") if p.is_file())<=512*2**20,"scratch cap")
+          def fetch(url,name,cap,expected=None):
+              need(url.startswith(BASE) and "?" not in url and "#" not in url,"source")
+              budget();p=W/name;need(not p.exists(),"duplicate")
+              r=run(["/usr/bin/curl","-q","--fail","--silent","--show-error","--proto","=https","--tlsv1.2","--connect-timeout","20","--max-time","120","--max-filesize",str(cap),"--header","Accept-Encoding: identity","--output",str(p),"--write-out","%{http_code}",url],125)
+              need(r.returncode==0 and r.stdout==b"200","HTTP")
+              n=p.stat().st_size;need(0<n<=cap and (expected is None or n==expected),"transfer size")
+              budget();return p
+          def verify(p,out,fp=FP):
+              r=run(["/usr/bin/gpgv","--homedir",str(W/"gnupg"),"--keyring",str(KEY),"--status-fd","1","--output",str(out),str(p)],30)
+              ls=[x.split() for x in r.stdout.decode("ascii").splitlines() if x.startswith("[GNUPG:] ")]
+              vs=[x for x in ls if x[1]=="VALIDSIG"]
+              bad={"BADSIG","ERRSIG","REVKEYSIG","EXPKEYSIG","EXPSIG","NO_PUBKEY","KEYEXPIRED","SIGEXPIRED","NODATA","FAILURE"}
+              need(r.returncode==0 and len(vs)==1 and len(vs[0])>=12 and vs[0][2]==fp and vs[0][-1]==fp and vs[0][8]=="1" and vs[0][9] in ("8","9","10") and vs[0][10]=="01" and not any(x[1] in bad for x in ls),"signature policy")
+              need(out.stat().st_size<=2*2**20,"release cap")
+              return out.read_bytes()
+          def fields(block):
+              d={};key=None
+              for l in block.splitlines():
+                  if l.startswith((" ","\t")):
+                      need(key is not None,"continuation")
+                      d[key]+="\n"+l
+                  else:
+                      m=re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)",l);need(m is not None,"field")
+                      key=m[1];need(key not in d,"duplicate field");d[key]=m[2]
+              return d
+          def utc(s):
+              t=email.utils.parsedate_to_datetime(s);need(t.tzinfo is not None,"timezone")
+              return t.astimezone(dt.timezone.utc)
+          def release(raw,suite,now):
+              r=fields(raw.decode().strip())
+              need(r.get("Origin")=="Ubuntu" and r.get("Label")=="Ubuntu" and r.get("Suite")==suite and r.get("Codename")=="noble","release identity")
+              need("arm64" in r["Architectures"].split() and "main" in r["Components"].split(),"scope")
+              need(-300<=(now-utc(r["Date"])).total_seconds()<=72*3600,"freshness")
+              if "Valid-Until" in r:need(utc(r["Date"])<=utc(r["Valid-Until"]) and now<=utc(r["Valid-Until"]),"expiry")
+              hits=[]
+              for l in r["SHA256"].splitlines():
+                  if not l.strip():continue
+                  x=l.split();need(len(x)==3 and re.fullmatch("[0-9a-f]{64}",x[0]) and x[1].isdigit(),"hash row")
+                  if x[2]==INDEX:hits.append((x[0],int(x[1])))
+              need(len(hits)==1 and 0<hits[0][1]<=32*2**20,"index row")
+              return r,hits[0]
+          def decode(p,h,n):
+              b=p.read_bytes();need(len(b)==n and sha(b)==h,"index digest")
+              d=lzma.LZMADecompressor(format=lzma.FORMAT_XZ,memlimit=64*2**20)
+              v=d.decompress(b,max_length=128*2**20+1)
+              need(len(v)<=128*2**20 and d.eof and not d.unused_data,"decode cap")
+              return v
+          def records(raw,suite):
+              hits={}
+              for block in raw.decode().strip().split("\n\n"):
+                  if not any(l in ("Package: "+n for n in NAMES) for l in block.splitlines()):continue
+                  r=fields(block);name=r["Package"];v=r["Version"]
+                  need(name in NAMES and r["Architecture"]=="arm64","package identity")
+                  need(len(v)<=100 and re.fullmatch(r"16\.[0-9]+[-+~.a-zA-Z0-9]*",v),"version")
+                  need(re.fullmatch(r"pool/main/p/postgresql-16/[A-Za-z0-9.+_~%:-]+_arm64\.deb",r["Filename"]) and ".." not in r["Filename"],"path")
+                  need(r.get("Source",name).split(" ")[0]=="postgresql-16","source")
+                  need(re.fullmatch("[0-9a-f]{64}",r["SHA256"]) and r["Size"].isdigit() and 0<int(r["Size"])<2**30,"digest/size")
+                  k=(name,v);need(k not in hits,"duplicate package")
+                  hits[k]={"suite":suite,"package":name,"version":v,"architecture":"arm64","source":r.get("Source",name),"filename":r["Filename"],"bytes":int(r["Size"]),"sha256":r["SHA256"]}
+                  need(len(hits)<=40,"row cap")
+              return hits
+          def floor(v):
+              m=re.fullmatch(r"16\.([0-9]+)-[A-Za-z0-9.+]+",v)
+              return m is not None and int(m[1])>=16
+          def reject(fn):
+              try:fn()
+              except (ValueError,KeyError,lzma.LZMAError):return
+              raise ValueError("negative accepted")
+          def report(k,v):print(k,json.dumps(v,sort_keys=True,separators=(",",":")),flush=True)
+          with tempfile.TemporaryDirectory(prefix="public-pg-index-") as root:
+              W=pathlib.Path(root);(W/"gnupg").mkdir(mode=0o700)
+              ENV={"PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":str(W),"GNUPGHOME":str(W/"gnupg")}
+              try:
+                  budget()
+                  need(text(["/usr/bin/uname","-m"])=="aarch64" and text(["/usr/bin/dpkg","--print-architecture"])=="arm64","native runner")
+                  osr=pathlib.Path("/etc/os-release").read_text().splitlines()
+                  need("VERSION_CODENAME=noble" in osr and "ID=ubuntu" in osr,"runner OS")
+                  image=os.environ.get("ImageVersion","")
+                  need(re.fullmatch(r"[0-9.]{1,40}",image) and os.environ.get("ImageOS")=="ubuntu24","runner image")
+                  report("RUNNER",{"image":image,"arch":"arm64","kernel":text(["/usr/bin/uname","-r"])})
+                  for tool in ("/usr/bin/gpgv","/usr/bin/curl","/usr/bin/python3","/usr/bin/dpkg"):
+                      p=pathlib.Path(tool).resolve();b=p.read_bytes();s=p.stat()
+                      need(p.is_file() and s.st_uid==0 and not s.st_mode&0o022 and b[:6]==b"\x7fELF\x02\x01" and int.from_bytes(b[18:20],"little")==183,"tool identity")
+                      report("TOOL",{"path":tool,"sha256":sha(b),"owner":text(["/usr/bin/dpkg-query","-S",str(p)])})
+                  for p,h in ((KEY,KEY_HASH),(RING,RING_HASH)):
+                      need(p.is_file() and not p.is_symlink() and p.stat().st_uid==0 and not p.stat().st_mode&0o022 and sha(p.read_bytes())==h,"key anchor")
+                  report("ANCHOR",{"fingerprint":FP,"key_sha256":KEY_HASH,"keyring_sha256":RING_HASH,"bootstrap":"provider tools; no independent ARM64 binary authentication"})
+                  rows={}
+                  for suite in ("noble-security","noble-updates"):
+                      rp=fetch(BASE+suite+"/InRelease",suite+".InRelease",2*2**20)
+                      plain=verify(rp,W/(suite+".Release"));now=dt.datetime.now(dt.timezone.utc)
+                      r,(h,n)=release(plain,suite,now)
+                      reject(lambda:release(plain,suite,now+dt.timedelta(days=4)))
+                      reject(lambda:verify(rp,W/(suite+".wrong"),"0"*40))
+                      raw=rp.read_bytes();needle=b"Origin: Ubuntu";need(needle in raw,"tamper fixture")
+                      t=W/(suite+".tamper");t.write_bytes(raw.replace(needle,b"Origin: Xbuntu",1))
+                      reject(lambda:verify(t,W/(suite+".bad")))
+                      path="main/binary-arm64/by-hash/SHA256/"+h if r.get("Acquire-By-Hash")=="yes" else INDEX
+                      ip=fetch(BASE+suite+"/"+path,suite+".xz",32*2**20,n)
+                      reject(lambda:decode(ip,"0"*64,n))
+                      hits=records(decode(ip,h,n),suite)
+                      report("INDEX",{"suite":suite,"inrelease_sha256":sha(raw),"release_sha256":sha(plain),"signer":FP,"date":r["Date"],"valid_until":r.get("Valid-Until"),"index_path":path,"index_sha256":h,"index_bytes":n,"negative_controls":"passed"})
+                      for k,v in hits.items():
+                          report("PACKAGE",v)
+                          if k in rows:need(all(rows[k][f]==v[f] for f in ("source","architecture","filename","bytes","sha256")),"cross-pocket conflict")
+                          rows[k]=v
+                      budget()
+                  need(not floor("16.15-0ubuntu0.24.04.1") and floor("16.16-0ubuntu0.24.04.1"),"floor fixture")
+                  pairs=sorted(v for n,v in rows if n==NAMES[0] and (NAMES[1],v) in rows and floor(v))
+                  report("RESULT",{"status":"ELIGIBLE_PACKAGE_CANDIDATE" if pairs else "PACKAGE_FLOOR_HOLD","matching_versions":pairs,"packages_downloaded":False,"runtime_tested":False})
+              except Exception as ex:
+                  report("RESULT",{"status":"INDEX_AUTH_FAILURE","reason":type(ex).__name__,"packages_downloaded":False,"runtime_tested":False})
+                  raise SystemExit(1)
+          PY
