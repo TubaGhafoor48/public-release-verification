@@ -138,8 +138,8 @@ jobs:
                   report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
                   checkpoint="STARTUP_IMAGE_OS"
                   image_os=os.environ.get("ImageOS")
-                  report("STARTUP_IMAGE_OS",{"category":"EXPECTED" if image_os=="ubuntu24" else "KNOWN_ARM_LABEL" if image_os=="ubuntu24-arm64" else "MISSING" if not image_os else "OTHER"})
-                  need(image_os=="ubuntu24","runner image")
+                  report("STARTUP_IMAGE_OS",{"category":"EXPECTED" if image_os=="ubuntu24-arm64" else "KNOWN_X64_LABEL" if image_os=="ubuntu24" else "MISSING" if not image_os else "OTHER"})
+                  need(image_os=="ubuntu24-arm64","runner image")
                   report("STARTUP",{"checkpoint":checkpoint,"status":"PASS"})
                   checkpoint="STARTUP_KERNEL_REPORT"
                   report("RUNNER",{"image":image,"arch":"arm64","kernel":text(["/usr/bin/uname","-r"])})
